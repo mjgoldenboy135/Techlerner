@@ -67,6 +67,15 @@ label{font-size:14px;color:var(--mut)}
 {
 const $=id=>document.getElementById(id);
 const PREFIX='holocall-v1-';
+// TURN relay (Metered Open Relay). Fill both to route calls through a relay when direct links fail.
+const METERED_APP='', METERED_KEY='';
+async function peerOpts(){
+  const ice=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}];
+  if(METERED_APP&&METERED_KEY){try{const r=await fetch('https://'+METERED_APP+'.metered.live/api/v1/turn/credentials?apiKey='+METERED_KEY);
+    if(r.ok)ice.push(...await r.json())}catch(e){}}
+  else ice.push({urls:['turn:eu-0.turn.peerjs.com:3478','turn:us-0.turn.peerjs.com:3478'],username:'peerjs',credential:'peerjsp'});
+  return {config:{iceServers:ice}};
+}
 const MP='https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/';
 let peer=null, call=null, localStream=null, muted=false;
 
@@ -110,7 +119,7 @@ $('hostBtn').onclick=async()=>{
   setStatus('Room '+c+' · waiting for guest…');
   tip('Share room code '+c+' with your friend',4000);
 
-  peer=new Peer(PREFIX+c);
+  peer=new Peer(PREFIX+c,await peerOpts());
   peer.on('error',e=>{
     if(e.type==='unavailable-id')fail('Room '+c+' already has a host. Pick another code.');
     else if(e.type!=='peer-unavailable')fail('Connection error: '+e.type);
@@ -256,16 +265,20 @@ $('guestBtn').onclick=async()=>{
   const loop=async()=>{if(!busy&&self.readyState>=2){busy=true;try{await seg.send({image:self})}catch(e){}busy=false}requestAnimationFrame(loop)};
   loop();
 
-  function connect(){
+  async function connect(){
     setStatus('Joining room '+c+'…');
     const out=new MediaStream([...pack.captureStream(24).getVideoTracks(),...localStream.getAudioTracks()]);
-    peer=new Peer();
+    peer=new Peer(await peerOpts());
     peer.on('error',e=>{if(e.type==='peer-unavailable'){fail('No host in room '+c+' yet. Retrying…');setTimeout(dial,3000)}else fail('Connection error: '+e.type)});
     const dial=()=>{
       call=peer.call(PREFIX+c,out);
       if(!call)return;
       call.on('stream',s=>{const v=$('guestView');v.srcObject=s;v.muted=true;v.classList.remove('hid');$('gl').classList.add('hid');v.play().catch(()=>{});const a=$('remoteAudio');a.srcObject=s;playSafe(a);setStatus('Room '+c+' · you are in their room');tip('')});
-      call.on('close',()=>setStatus('Host ended the call'));
+      call.on('close',()=>setStatus('Call closed · reconnecting…'));
+      const me=call;let bad=0;
+      const t=setInterval(()=>{if(call!==me){clearInterval(t);return}const st=me.peerConnection&&me.peerConnection.iceConnectionState;
+        bad=(st==='disconnected'||st==='failed'||st==='closed')?bad+1:0;
+        if(bad>=5){clearInterval(t);setStatus('Link lost · reconnecting…');try{me.close()}catch(e){}dial()}},1000);
     };
     peer.on('open',dial);
   }
