@@ -19,7 +19,7 @@ label{font-size:14px;color:var(--mut)}
 .btn:focus-visible{outline:3px solid #fff;outline-offset:2px}
 .hint{font-size:13px}
 #stage{position:fixed;inset:0;display:none;background:#000;touch-action:none}
-#gl,#guestView{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#gl,#gv{position:absolute;inset:0;width:100%;height:100%}
 #self{position:absolute;right:12px;top:calc(56px + env(safe-area-inset-top));width:26vw;max-width:140px;border-radius:12px;transform:scaleX(-1);border:2px solid #ffffff55;display:none;background:#111}
 #bar{position:absolute;left:0;right:0;top:0;padding:calc(10px + env(safe-area-inset-top)) 12px 10px;display:flex;gap:8px;align-items:center;background:linear-gradient(#000a,#0000);font-size:14px}
 #status{flex:1}
@@ -28,9 +28,9 @@ label{font-size:14px;color:var(--mut)}
 #ctrls .btn.end{background:#d92d20}
 .chip{background:#ffffff22;padding:6px 10px;border-radius:99px;cursor:pointer;border:0;color:#fff;font-size:13px;min-height:36px}
 #tip{position:absolute;left:50%;top:45%;transform:translate(-50%,-50%);background:#000b;padding:14px 18px;border-radius:14px;text-align:center;max-width:86vw;font-size:15px}
-.hid{display:none!important}
-#remote{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 #dbg{position:absolute;left:12px;bottom:calc(84px + env(safe-area-inset-bottom));font-size:12px;color:#fffc;background:#0007;padding:4px 8px;border-radius:8px}
+.hid{display:none!important}
+.off{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none;left:0;top:0}
 </style>
 </head>
 <body>
@@ -38,16 +38,15 @@ label{font-size:14px;color:var(--mut)}
   <h1>HoloCall</h1>
   <p>A video call where your friend appears in your room, cut out of their background and placed in your camera view.</p>
   <label for="code">Room code</label>
-  <input id="code" maxlength="8" autocomplete="off" inputmode="text">
+  <input id="code" maxlength="8" autocomplete="off">
   <button class="btn pri" id="hostBtn">I'm the host · back camera</button>
   <button class="btn" id="guestBtn">I'll appear · front camera</button>
-  <p class="hint">Both phones use the same room code. The host starts first. Use the guest's phone 1–2 m away against a plain wall for the cleanest cut-out.</p>
+  <p class="hint">Both phones use the same room code. Earphones stop echo. For the cleanest cut-out the guest stands 1–2 m from the phone in good light.</p>
 </div>
 
 <div id="stage">
-  <video id="remote" playsinline autoplay muted></video>
   <canvas id="gl"></canvas>
-  <video id="guestView" playsinline autoplay class="hid"></video>
+  <canvas id="gv" class="hid"></canvas>
   <video id="self" playsinline autoplay muted></video>
   <div id="bar"><span id="status">Starting…</span><button class="chip" id="share">Copy invite</button></div>
   <div id="tip" class="hid"></div>
@@ -58,89 +57,95 @@ label{font-size:14px;color:var(--mut)}
     <button class="btn end" id="end">End</button>
   </div>
 </div>
-<audio id="remoteAudio" autoplay></audio>
-<video id="camv" playsinline autoplay muted style="position:fixed;width:2px;height:2px;opacity:0;pointer-events:none"></video>
+<video id="camv" class="off" playsinline autoplay muted></video>
 
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/selfie_segmentation.js" crossorigin="anonymous"></script>
 <script>
 {
 const $=id=>document.getElementById(id);
-const PREFIX='holocall-v1-';
-// TURN relay (Metered Open Relay). Fill both to route calls through a relay when direct links fail.
-const METERED_APP='', METERED_KEY='';
-async function peerOpts(){
-  const ice=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}];
-  if(METERED_APP&&METERED_KEY){try{const r=await fetch('https://'+METERED_APP+'.metered.live/api/v1/turn/credentials?apiKey='+METERED_KEY);
-    if(r.ok)ice.push(...await r.json())}catch(e){}}
-  else ice.push({urls:['turn:eu-0.turn.peerjs.com:3478','turn:us-0.turn.peerjs.com:3478'],username:'peerjs',credential:'peerjsp'});
-  return {config:{iceServers:ice}};
-}
 const MP='https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/';
-let peer=null, call=null, localStream=null, muted=false;
+// Relay server. Same host when the page is served by the relay itself.
+const RELAY_HOST='holocall-live.onrender.com';
+const wsBase=()=>(location.host.includes('onrender.com')||location.protocol==='file:')?'wss://'+RELAY_HOST+'/ws':(location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws';
 
-// room code from link
+let ws=null, localStream=null, muted=false, AC=null, role='', room='';
+const S={server:'connecting',peer:false,fpsIn:0,ai:'-'};let framesIn=0;
+
 const rnd=()=>Array.from({length:6},()=>'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.floor(Math.random()*31)]).join('');
-const fromHash=location.hash.replace('#','').toUpperCase();
-$('code').value=fromHash||rnd();
-
-function attachRemote(s){const v=$('remote');v.srcObject=s;v.muted=true;v.play().catch(()=>{});
-  const a=$('remoteAudio');a.srcObject=s;playSafe(a)}
-function watch(getCall,role){setInterval(()=>{const c=getCall();const pc=c&&c.peerConnection;const v=role==='host'?$('remote'):$('guestView');
-  $('dbg').textContent=(pc?'link: '+pc.iceConnectionState:'link: none')+' · video: '+(v.videoWidth?v.videoWidth+'×'+v.videoHeight:'none')+(role==='guest'?' · AI: '+G.ai:'')},1000)}
-const G={ai:'loading'};
+$('code').value=(location.hash.replace('#','').toUpperCase())||rnd();
+const code=()=>$('code').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
 const setStatus=t=>$('status').textContent=t;
 const tip=(t,ms)=>{const e=$('tip');if(!t){e.classList.add('hid');return}e.textContent=t;e.classList.remove('hid');if(ms)setTimeout(()=>e.classList.add('hid'),ms)};
-const code=()=>$('code').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
+const enter=()=>{$('home').style.display='none';$('stage').style.display='block'};
+const fail=m=>{setStatus(m);tip(m)};
 
-function enter(){$('home').style.display='none';$('stage').style.display='block'}
-function fail(msg){setStatus(msg);tip(msg)}
+setInterval(()=>{S.fpsIn=framesIn;framesIn=0;
+  $('dbg').textContent='server: '+S.server+' · other phone: '+(S.peer?'in room':'not yet')+' · video in: '+S.fpsIn+' fps'+(role==='guest'?' · AI: '+S.ai:'')},1000);
 
-async function playSafe(v){try{await v.play()}catch(e){tip('Tap the screen to turn on sound');addEventListener('pointerdown',()=>v.play().then(()=>tip('')),{once:true})}}
+$('share').onclick=async()=>{const link='https://'+RELAY_HOST+'/#'+code();
+  try{await navigator.clipboard.writeText(link);tip('Invite link copied',1500)}catch(e){tip(link)}};
+$('mute').onclick=()=>{muted=!muted;$('mute').textContent=muted?'Unmute':'Mute'};
+$('end').onclick=()=>{try{ws&&ws.close()}catch(e){}localStream&&localStream.getTracks().forEach(t=>t.stop());location.hash=code();location.reload()};
 
-$('share').onclick=async()=>{
-  const link=location.origin+location.pathname+'#'+code();
-  try{await navigator.clipboard.writeText(link);tip('Invite link copied',1500)}catch(e){tip(link)}
-};
-$('mute').onclick=()=>{muted=!muted;localStream&&localStream.getAudioTracks().forEach(t=>t.enabled=!muted);$('mute').textContent=muted?'Unmute':'Mute'};
-$('end').onclick=()=>{try{call&&call.close()}catch(e){}try{peer&&peer.destroy()}catch(e){}localStream&&localStream.getTracks().forEach(t=>t.stop());location.hash=code();location.reload()};
+/* ---------- relay connection ---------- */
+let onVideo=()=>{};
+function connectRelay(){
+  S.server='connecting';
+  const s=new WebSocket(wsBase()+'?room='+room+'&role='+role);
+  s.binaryType='arraybuffer';ws=s;
+  const wake=setTimeout(()=>{if(s.readyState===0)tip('Waking the server, this can take up to a minute…')},3000);
+  s.onopen=()=>{clearTimeout(wake);tip('');S.server='connected'};
+  s.onmessage=e=>{
+    if(typeof e.data==='string'){const m=JSON.parse(e.data);if(m.t==='peers'){S.peer=role==='host'?m.guest:m.host;
+      setStatus('Room '+room+(S.peer?' · connected':' · waiting for '+(role==='host'?'guest':'host')+'…'))}return}
+    const b=new Uint8Array(e.data);
+    if(b[0]===1){framesIn++;onVideo(new Blob([b.subarray(1)],{type:'image/jpeg'}))}
+    else if(b[0]===2)playPCM(new Int16Array(e.data.slice(1)));
+  };
+  s.onclose=()=>{clearTimeout(wake);S.server='reconnecting';S.peer=false;if(ws===s)setTimeout(connectRelay,2000)};
+}
+const canSend=lim=>ws&&ws.readyState===1&&ws.bufferedAmount<lim;
+function sendBin(type,buf){const out=new Uint8Array(buf.byteLength+1);out[0]=type;out.set(new Uint8Array(buf),1);ws.send(out)}
+function sendJpeg(canvas,q){if(!canSend(250000))return;canvas.toBlob(b=>{if(b&&canSend(400000))b.arrayBuffer().then(a=>sendBin(1,a))},'image/jpeg',q)}
+
+/* ---------- audio (16 kHz PCM over the relay) ---------- */
+let playT=0;
+function startMic(stream){
+  const src=AC.createMediaStreamSource(stream);
+  const sp=AC.createScriptProcessor(2048,1,1);const ratio=AC.sampleRate/16000;
+  sp.onaudioprocess=e=>{
+    if(muted||!canSend(600000))return;
+    const inp=e.inputBuffer.getChannelData(0);const n=Math.floor(inp.length/ratio);const out=new Int16Array(n);
+    for(let i=0;i<n;i++){let s=0,a=Math.floor(i*ratio),z=Math.floor((i+1)*ratio);for(let j=a;j<z;j++)s+=inp[j];s/=Math.max(1,z-a);out[i]=Math.max(-1,Math.min(1,s))*32767}
+    sendBin(2,out.buffer);
+  };
+  const g=AC.createGain();g.gain.value=0;src.connect(sp);sp.connect(g);g.connect(AC.destination);
+}
+function playPCM(pcm){
+  if(!AC)return;if(AC.state==='suspended')AC.resume();
+  const buf=AC.createBuffer(1,pcm.length,16000);const ch=buf.getChannelData(0);
+  for(let i=0;i<pcm.length;i++)ch[i]=pcm[i]/32768;
+  const now=AC.currentTime;if(playT<now+0.05||playT>now+0.6)playT=now+0.12;
+  const s=AC.createBufferSource();s.buffer=buf;s.connect(AC.destination);s.start(playT);playT+=buf.duration;
+}
 
 /* ================= HOST (back camera) ================= */
-$('hostBtn').onclick=async()=>{
-  const c=code(); if(c.length<4){alert('Room code needs at least 4 letters');return}
-  enter(); location.hash=c;
-  try{
-    localStream=await navigator.mediaDevices.getUserMedia({
-      video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},
-      audio:{echoCancellation:true,noiseSuppression:true}});
-  }catch(e){fail('Camera/mic blocked. Open this page over https and allow access.');return}
-  const cam=$('camv'); cam.srcObject=localStream; await playSafe(cam);
-  startRenderer(cam);watch(()=>call,'host');
-  setStatus('Room '+c+' · waiting for guest…');
-  tip('Share room code '+c+' with your friend',4000);
-
-  peer=new Peer(PREFIX+c,await peerOpts());
-  peer.on('error',e=>{
-    if(e.type==='unavailable-id')fail('Room '+c+' already has a host. Pick another code.');
-    else if(e.type!=='peer-unavailable')fail('Connection error: '+e.type);
-  });
-  peer.on('call',incoming=>{
-    if(call){try{call.close()}catch(e){}}
-    call=incoming;
-    const out=new MediaStream([...$('gl').captureStream(24).getVideoTracks(),...localStream.getAudioTracks()]);
-    call.answer(out);
-    setStatus('Room '+c+' · connecting…');
-    call.on('stream',s=>{attachRemote(s);setStatus('Room '+c+' · connected');tip('Drag to move · pinch to resize',3000)});
-    call.on('close',()=>{setStatus('Room '+c+' · guest left');R.ready=false});
-  });
-};
-
-/* ---------- WebGL compositor ---------- */
-const R={x:.5,y:.93,h:.72,ready:false,shadow:true,amb:[.5,.5,.5]};
+const R={x:.5,y:.93,h:.72,shadow:true,amb:[.5,.5,.5],img:null,fresh:false};
 $('shadowBtn').onclick=()=>{R.shadow=!R.shadow;$('shadowBtn').textContent=R.shadow?'Shadow on':'Shadow off'};
 
+$('hostBtn').onclick=async()=>{
+  room=code();if(room.length<4){tip('Room code needs at least 4 letters',2000);return}
+  role='host';AC=new AudioContext();enter();location.hash=room;
+  try{localStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:{echoCancellation:true,noiseSuppression:true}})}
+  catch(e){fail('Camera/mic blocked. Allow access and reload.');return}
+  const cam=$('camv');cam.srcObject=localStream;cam.play().catch(()=>{});
+  onVideo=b=>createImageBitmap(b).then(bm=>{if(R.img&&R.img.close)R.img.close();R.img=bm;R.fresh=true}).catch(()=>{});
+  startRenderer(cam);startMic(localStream);connectRelay();
+  setStatus('Room '+room+' · waiting for guest…');tip('Share room code '+room+' or tap Copy invite',4000);
+};
+
 function startRenderer(cam){
-  const cv=$('gl'), remote=$('remote');
+  const cv=$('gl');
   const gl=cv.getContext('webgl',{premultipliedAlpha:true,alpha:false,antialias:false});
   if(!gl){fail('WebGL not supported');return}
   const vs=`attribute vec2 aP;uniform vec4 uRect;uniform vec4 uUV;varying vec2 vUV;varying vec2 vQ;
@@ -168,57 +173,52 @@ function startRenderer(cam){
   const U={};['uRect','uUV','uTex','uMode','uAmb','uTime','uTexel'].forEach(n=>U[n]=gl.getUniformLocation(pr,n));
   const mkTex=()=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
     [[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE],[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR]].forEach(p=>gl.texParameteri(gl.TEXTURE_2D,p[0],p[1]));return t};
-  const tCam=mkTex(), tRem=mkTex();
+  const tCam=mkTex(),tRem=mkTex();
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
   gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
 
-  // ambient colour sampler
   const sc=document.createElement('canvas');sc.width=16;sc.height=9;const sx=sc.getContext('2d',{willReadFrequently:true});
   setInterval(()=>{if(cam.readyState<2)return;sx.drawImage(cam,0,0,16,9);const d=sx.getImageData(0,0,16,9).data;let r=0,g=0,b=0;
-    for(let i=0;i<d.length;i+=4){r+=d[i];g+=d[i+1];b+=d[i+2]}const n=d.length/4*255;
-    R.amb=R.amb.map((v,i)=>v*.7+[r,g,b][i]/n*.3)},400);
+    for(let i=0;i<d.length;i+=4){r+=d[i];g+=d[i+1];b+=d[i+2]}const n=d.length/4*255;R.amb=R.amb.map((v,i)=>v*.7+[r,g,b][i]/n*.3)},400);
+
+  // small copy of the composite, sent back so the guest sees the room
+  const back=document.createElement('canvas'),bx=back.getContext('2d');let lastBack=0;
 
   function size(){const dpr=Math.min(devicePixelRatio||1,2);cv.width=Math.round(innerWidth*dpr);cv.height=Math.round(innerHeight*dpr)}
   size();addEventListener('resize',size);
-
-  const rect=(x0,y0,x1,y1)=>gl.uniform4f(U.uRect,x0*2-1,1-y1*2,x1*2-1,1-y0*2); // screen fractions, y from top
+  const rect=(x0,y0,x1,y1)=>gl.uniform4f(U.uRect,x0*2-1,1-y1*2,x1*2-1,1-y0*2);
 
   function frame(t){
-    const W=cv.width,H=cv.height;gl.viewport(0,0,W,H);
-    gl.uniform1f(U.uTime,(t%10000)/1000);
-    // background camera, cover-fit
+    const W=cv.width,H=cv.height;gl.viewport(0,0,W,H);gl.uniform1f(U.uTime,(t%10000)/1000);
     if(cam.readyState>=2&&cam.videoWidth){
       gl.bindTexture(gl.TEXTURE_2D,tCam);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,cam);
       const ca=W/H,va=cam.videoWidth/cam.videoHeight;let u0=0,v0=0,u1=1,v1=1;
       if(va>ca){const f=ca/va;u0=(1-f)/2;u1=1-u0}else{const f=va/ca;v0=(1-f)/2;v1=1-v0}
       gl.uniform1f(U.uMode,0);gl.uniform4f(U.uUV,u0,v0,u1,v1);rect(0,0,1,1);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
     }
-    // guest cut-out
-    if(remote.readyState>=2&&remote.videoWidth){
-      R.ready=true;
-      gl.bindTexture(gl.TEXTURE_2D,tRem);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,remote);
-      const asp=(remote.videoWidth/2)/remote.videoHeight;
-      const ph=R.h, pw=ph*H*asp/W;
+    const im=R.img;
+    if(im&&S.peer){
+      gl.bindTexture(gl.TEXTURE_2D,tRem);
+      if(R.fresh){gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,im);R.fresh=false}
+      const asp=(im.width/2)/im.height,ph=R.h,pw=ph*H*asp/W;
       gl.uniform4f(U.uUV,0,0,1,1);
-      if(R.shadow){
-        const sw=pw*.6, shh=sw*W/H*.16;
-        gl.uniform1f(U.uMode,1);rect(R.x-sw/2,R.y-shh*.6,R.x+sw/2,R.y+shh*.4);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
-      }
-      gl.uniform1f(U.uMode,2);gl.uniform3f(U.uAmb,...R.amb);gl.uniform2f(U.uTexel,1/remote.videoWidth,1/remote.videoHeight);
+      if(R.shadow){const sw=pw*.6,shh=sw*W/H*.16;gl.uniform1f(U.uMode,1);rect(R.x-sw/2,R.y-shh*.6,R.x+sw/2,R.y+shh*.4);gl.drawArrays(gl.TRIANGLE_STRIP,0,4)}
+      gl.uniform1f(U.uMode,2);gl.uniform3f(U.uAmb,...R.amb);gl.uniform2f(U.uTexel,1/im.width,1/im.height);
       rect(R.x-pw/2,R.y-ph,R.x+pw/2,R.y);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
     }
+    if(S.peer&&t-lastBack>150){lastBack=t;const bw=360,bh=Math.round(360*H/W);
+      if(back.width!==bw||back.height!==bh){back.width=bw;back.height=bh}
+      bx.drawImage(cv,0,0,bw,bh);sendJpeg(back,.55)}
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
 
-  // drag + pinch
   const pts=new Map();let base=null;
-  cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);base=null});
+  cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);base=null;if(AC&&AC.state==='suspended')AC.resume()});
   cv.addEventListener('pointermove',e=>{
     if(!pts.has(e.pointerId))return;const prev=pts.get(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);
     if(pts.size===1){R.x=Math.min(1,Math.max(0,R.x+(e.clientX-prev[0])/innerWidth));R.y=Math.min(1.1,Math.max(.2,R.y+(e.clientY-prev[1])/innerHeight))}
-    else if(pts.size===2){const [a,b]=[...pts.values()];const d=Math.hypot(a[0]-b[0],a[1]-b[1]);
-      if(!base)base={d,h:R.h};else R.h=Math.min(1.6,Math.max(.15,base.h*d/base.d))}
+    else if(pts.size===2){const [a,b]=[...pts.values()];const d=Math.hypot(a[0]-b[0],a[1]-b[1]);if(!base)base={d,h:R.h};else R.h=Math.min(1.6,Math.max(.15,base.h*d/base.d))}
   });
   const up=e=>{pts.delete(e.pointerId);base=null};
   cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
@@ -227,61 +227,46 @@ function startRenderer(cam){
 
 /* ================= GUEST (front camera) ================= */
 $('guestBtn').onclick=async()=>{
-  const c=code(); if(c.length<4){alert('Enter the host\'s room code');return}
-  enter(); location.hash=c; $('shadowBtn').classList.add('hid');
-  try{
-    localStream=await navigator.mediaDevices.getUserMedia({
-      video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},
-      audio:{echoCancellation:true,noiseSuppression:true}});
-  }catch(e){fail('Camera/mic blocked. Open this page over https and allow access.');return}
-  const self=$('self');self.srcObject=localStream;self.style.display='block';await playSafe(self);
-  setStatus('Loading cut-out AI…');
+  room=code();if(room.length<4){tip('Enter the host\'s room code',2000);return}
+  role='guest';AC=new AudioContext();enter();location.hash=room;$('shadowBtn').classList.add('hid');
+  try{localStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},audio:{echoCancellation:true,noiseSuppression:true}})}
+  catch(e){fail('Camera/mic blocked. Allow access and reload.');return}
+  const self=$('self');self.srcObject=localStream;self.style.display='block';self.play().catch(()=>{});
 
-  // packed canvas: [colour | mask]
+  // show the host's room
+  const gv=$('gv'),gx=gv.getContext('2d');gv.classList.remove('hid');$('gl').classList.add('hid');
+  const fitGv=()=>{gv.width=innerWidth;gv.height=innerHeight};fitGv();addEventListener('resize',fitGv);
+  onVideo=b=>createImageBitmap(b).then(bm=>{const ca=gv.width/gv.height,ia=bm.width/bm.height;let sw=bm.width,sh=bm.height,sx=0,sy=0;
+    if(ia>ca){sw=bm.height*ca;sx=(bm.width-sw)/2}else{sh=bm.width/ca;sy=(bm.height-sh)/2}
+    gx.drawImage(bm,sx,sy,sw,sh,0,0,gv.width,gv.height);bm.close&&bm.close()}).catch(()=>{});
+  gv.addEventListener('pointerdown',()=>{if(AC.state==='suspended')AC.resume()});
+
+  startMic(localStream);connectRelay();setStatus('Joining room '+room+'…');
+
+  // packed frame: [colour | mask]
   const pack=document.createElement('canvas'),px=pack.getContext('2d');
-  const mc=document.createElement('canvas'),mx=mc.getContext('2d');
-  let tw=0,th=0;
-  const seg=new SelfieSegmentation({locateFile:f=>MP+f});
-  seg.setOptions({modelSelection:0,selfieMode:false});
-  watch(()=>call,'guest');
-  const fit=(iw,ih)=>{const s=Math.min(1,480/Math.max(iw,ih));const w=Math.round(iw*s/2)*2,h=Math.round(ih*s/2)*2;
+  const mc=document.createElement('canvas'),mx=mc.getContext('2d');let tw=0,th=0,lastAI=0;
+  const fit=(iw,ih)=>{const s=Math.min(1,400/Math.max(iw,ih));const w=Math.round(iw*s/2)*2,h=Math.round(ih*s/2)*2;
     if(w!==tw||h!==th){tw=w;th=h;pack.width=tw*2;pack.height=th;mc.width=tw;mc.height=th}};
-  let lastAI=0;
-  // fallback: if AI gives nothing for 3s, send plain video with a full mask so the person still appears
-  setInterval(()=>{if(performance.now()-lastAI<3000||self.readyState<2)return;G.ai=lastAI?'stalled':'not loaded (sending full frame)';
-    fit(self.videoWidth,self.videoHeight);px.drawImage(self,0,0,tw,th);px.fillStyle='#fff';px.fillRect(tw,0,tw,th)},80);
-  const waitCam=()=>self.videoWidth?(fit(self.videoWidth,self.videoHeight),px.fillStyle='#000',px.fillRect(0,0,tw*2,th),connect()):setTimeout(waitCam,100);
-  waitCam();
-  seg.onResults(r=>{lastAI=performance.now();G.ai='on';
-    fit(r.image.width,r.image.height);
-    px.globalCompositeOperation='source-over';
-    px.drawImage(r.image,0,0,tw,th);
-    mx.globalCompositeOperation='copy';mx.drawImage(r.segmentationMask,0,0,tw,th);
-    mx.globalCompositeOperation='source-in';mx.fillStyle='#fff';mx.fillRect(0,0,tw,th);
-    px.fillStyle='#000';px.fillRect(tw,0,tw,th);px.drawImage(mc,tw,0);
-  });
-  try{await seg.initialize()}catch(e){G.ai='failed'}
-  let busy=false;
-  const loop=async()=>{if(!busy&&self.readyState>=2){busy=true;try{await seg.send({image:self})}catch(e){}busy=false}requestAnimationFrame(loop)};
-  loop();
+  let lastSend=0;const trySend=()=>{const n=performance.now();if(S.peer&&n-lastSend>95){lastSend=n;sendJpeg(pack,.7)}};
 
-  async function connect(){
-    setStatus('Joining room '+c+'…');
-    const out=new MediaStream([...pack.captureStream(24).getVideoTracks(),...localStream.getAudioTracks()]);
-    peer=new Peer(await peerOpts());
-    peer.on('error',e=>{if(e.type==='peer-unavailable'){fail('No host in room '+c+' yet. Retrying…');setTimeout(dial,3000)}else fail('Connection error: '+e.type)});
-    const dial=()=>{
-      call=peer.call(PREFIX+c,out);
-      if(!call)return;
-      call.on('stream',s=>{const v=$('guestView');v.srcObject=s;v.muted=true;v.classList.remove('hid');$('gl').classList.add('hid');v.play().catch(()=>{});const a=$('remoteAudio');a.srcObject=s;playSafe(a);setStatus('Room '+c+' · you are in their room');tip('')});
-      call.on('close',()=>setStatus('Call closed · reconnecting…'));
-      const me=call;let bad=0;
-      const t=setInterval(()=>{if(call!==me){clearInterval(t);return}const st=me.peerConnection&&me.peerConnection.iceConnectionState;
-        bad=(st==='disconnected'||st==='failed'||st==='closed')?bad+1:0;
-        if(bad>=5){clearInterval(t);setStatus('Link lost · reconnecting…');try{me.close()}catch(e){}dial()}},1000);
-    };
-    peer.on('open',dial);
-  }
+  let seg=null;
+  try{seg=new SelfieSegmentation({locateFile:f=>MP+f});seg.setOptions({modelSelection:0,selfieMode:false});
+    seg.onResults(r=>{lastAI=performance.now();S.ai='on';fit(r.image.width,r.image.height);
+      px.drawImage(r.image,0,0,tw,th);
+      mx.globalCompositeOperation='copy';mx.drawImage(r.segmentationMask,0,0,tw,th);
+      mx.globalCompositeOperation='source-in';mx.fillStyle='#fff';mx.fillRect(0,0,tw,th);
+      px.fillStyle='#000';px.fillRect(tw,0,tw,th);px.drawImage(mc,tw,0);trySend()});
+    S.ai='loading';await seg.initialize();
+  }catch(e){S.ai='failed';seg=null}
+
+  // fallback: no AI → send full frame so the person still appears
+  setInterval(()=>{if(performance.now()-lastAI<3000||self.readyState<2)return;S.ai=S.ai==='on'?'stalled':(S.ai==='loading'?'loading':'off (full frame)');
+    fit(self.videoWidth,self.videoHeight);px.drawImage(self,0,0,tw,th);px.fillStyle='#fff';px.fillRect(tw,0,tw,th);trySend()},100);
+
+  let busy=false;
+  const loop=async()=>{if(seg&&!busy&&self.readyState>=2){busy=true;try{await seg.send({image:self})}catch(e){}busy=false}requestAnimationFrame(loop)};
+  loop();
 };
 }
 </script>
