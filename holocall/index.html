@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>HoloCall</title>
+<style>
+:root{--bg:#0d0f12;--ink:#f2f3f5;--mut:#9aa0a8;--acc:#ff4f00}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;overflow:hidden;-webkit-user-select:none;user-select:none}
+button,input{font:inherit}
+#home{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;gap:18px;padding:24px max(24px,env(safe-area-inset-left));max-width:480px;margin:auto}
+h1{font-size:40px;line-height:1.05;margin:0}
+p{margin:0;color:var(--mut)}
+label{font-size:14px;color:var(--mut)}
+#code{width:100%;padding:14px;border-radius:12px;border:1px solid #333;background:#16191e;color:var(--ink);font-size:24px;letter-spacing:4px;text-transform:uppercase;text-align:center}
+.btn{min-height:52px;border:0;border-radius:12px;padding:12px 16px;font-weight:600;cursor:pointer;color:#fff;background:#2a2f37}
+.btn.pri{background:var(--acc)}
+.btn:focus-visible{outline:3px solid #fff;outline-offset:2px}
+.hint{font-size:13px}
+#stage{position:fixed;inset:0;display:none;background:#000;touch-action:none}
+#gl,#guestView{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#self{position:absolute;right:12px;top:calc(56px + env(safe-area-inset-top));width:26vw;max-width:140px;border-radius:12px;transform:scaleX(-1);border:2px solid #ffffff55;display:none;background:#111}
+#bar{position:absolute;left:0;right:0;top:0;padding:calc(10px + env(safe-area-inset-top)) 12px 10px;display:flex;gap:8px;align-items:center;background:linear-gradient(#000a,#0000);font-size:14px}
+#status{flex:1}
+#ctrls{position:absolute;left:0;right:0;bottom:0;padding:12px 12px calc(14px + env(safe-area-inset-bottom));display:flex;gap:8px;justify-content:center;background:linear-gradient(#0000,#000a)}
+#ctrls .btn{background:#ffffff22;backdrop-filter:blur(8px);flex:1;max-width:130px;font-size:14px}
+#ctrls .btn.end{background:#d92d20}
+.chip{background:#ffffff22;padding:6px 10px;border-radius:99px;cursor:pointer;border:0;color:#fff;font-size:13px;min-height:36px}
+#tip{position:absolute;left:50%;top:45%;transform:translate(-50%,-50%);background:#000b;padding:14px 18px;border-radius:14px;text-align:center;max-width:86vw;font-size:15px}
+.hid{display:none!important}
+#remote{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none;left:0;top:0}
+</style>
+</head>
+<body>
+<div id="home">
+  <h1>HoloCall</h1>
+  <p>A video call where your friend appears in your room, cut out of their background and placed in your camera view.</p>
+  <label for="code">Room code</label>
+  <input id="code" maxlength="8" autocomplete="off" inputmode="text">
+  <button class="btn pri" id="hostBtn">I'm the host · back camera</button>
+  <button class="btn" id="guestBtn">I'll appear · front camera</button>
+  <p class="hint">Both phones use the same room code. The host starts first. Use the guest's phone 1–2 m away against a plain wall for the cleanest cut-out.</p>
+</div>
+
+<div id="stage">
+  <canvas id="gl"></canvas>
+  <video id="guestView" playsinline autoplay class="hid"></video>
+  <video id="self" playsinline autoplay muted></video>
+  <div id="bar"><span id="status">Starting…</span><button class="chip" id="share">Copy invite</button></div>
+  <div id="tip" class="hid"></div>
+  <div id="ctrls">
+    <button class="btn" id="mute">Mute</button>
+    <button class="btn" id="shadowBtn">Shadow on</button>
+    <button class="btn end" id="end">End</button>
+  </div>
+</div>
+<video id="remote" playsinline autoplay></video>
+<video id="camv" playsinline autoplay muted style="position:fixed;width:2px;height:2px;opacity:0;pointer-events:none"></video>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/selfie_segmentation.js" crossorigin="anonymous"></script>
+<script>
+{
+const $=id=>document.getElementById(id);
+const PREFIX='holocall-v1-';
+const MP='https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/';
+let peer=null, call=null, localStream=null, muted=false;
+
+// room code from link
+const rnd=()=>Array.from({length:6},()=>'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.floor(Math.random()*31)]).join('');
+const fromHash=location.hash.replace('#','').toUpperCase();
+$('code').value=fromHash||rnd();
+
+const setStatus=t=>$('status').textContent=t;
+const tip=(t,ms)=>{const e=$('tip');if(!t){e.classList.add('hid');return}e.textContent=t;e.classList.remove('hid');if(ms)setTimeout(()=>e.classList.add('hid'),ms)};
+const code=()=>$('code').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
+
+function enter(){$('home').style.display='none';$('stage').style.display='block'}
+function fail(msg){setStatus(msg);tip(msg)}
+
+async function playSafe(v){try{await v.play()}catch(e){tip('Tap the screen to turn on sound');addEventListener('pointerdown',()=>v.play().then(()=>tip('')),{once:true})}}
+
+$('share').onclick=async()=>{
+  const link=location.origin+location.pathname+'#'+code();
+  try{await navigator.clipboard.writeText(link);tip('Invite link copied',1500)}catch(e){tip(link)}
+};
+$('mute').onclick=()=>{muted=!muted;localStream&&localStream.getAudioTracks().forEach(t=>t.enabled=!muted);$('mute').textContent=muted?'Unmute':'Mute'};
+$('end').onclick=()=>{try{call&&call.close()}catch(e){}try{peer&&peer.destroy()}catch(e){}localStream&&localStream.getTracks().forEach(t=>t.stop());location.hash=code();location.reload()};
+
+/* ================= HOST (back camera) ================= */
+$('hostBtn').onclick=async()=>{
+  const c=code(); if(c.length<4){alert('Room code needs at least 4 letters');return}
+  enter(); location.hash=c;
+  try{
+    localStream=await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},
+      audio:{echoCancellation:true,noiseSuppression:true}});
+  }catch(e){fail('Camera/mic blocked. Open this page over https and allow access.');return}
+  const cam=$('camv'); cam.srcObject=localStream; await playSafe(cam);
+  startRenderer(cam);
+  setStatus('Room '+c+' · waiting for guest…');
+  tip('Share room code '+c+' with your friend',4000);
+
+  peer=new Peer(PREFIX+c);
+  peer.on('error',e=>{
+    if(e.type==='unavailable-id')fail('Room '+c+' already has a host. Pick another code.');
+    else if(e.type!=='peer-unavailable')fail('Connection error: '+e.type);
+  });
+  peer.on('call',incoming=>{
+    if(call){try{call.close()}catch(e){}}
+    call=incoming;
+    const out=new MediaStream([...$('gl').captureStream(24).getVideoTracks(),...localStream.getAudioTracks()]);
+    call.answer(out);
+    setStatus('Room '+c+' · connecting…');
+    call.on('stream',s=>{const r=$('remote');r.srcObject=s;playSafe(r);setStatus('Room '+c+' · connected');tip('Drag to move · pinch to resize',3000)});
+    call.on('close',()=>{setStatus('Room '+c+' · guest left');R.ready=false});
+  });
+};
+
+/* ---------- WebGL compositor ---------- */
+const R={x:.5,y:.93,h:.72,ready:false,shadow:true,amb:[.5,.5,.5]};
+$('shadowBtn').onclick=()=>{R.shadow=!R.shadow;$('shadowBtn').textContent=R.shadow?'Shadow on':'Shadow off'};
+
+function startRenderer(cam){
+  const cv=$('gl'), remote=$('remote');
+  const gl=cv.getContext('webgl',{premultipliedAlpha:true,alpha:false,antialias:false});
+  if(!gl){fail('WebGL not supported');return}
+  const vs=`attribute vec2 aP;uniform vec4 uRect;uniform vec4 uUV;varying vec2 vUV;varying vec2 vQ;
+  void main(){vQ=aP;vUV=mix(uUV.xy,uUV.zw,aP);gl_Position=vec4(mix(uRect.xy,uRect.zw,aP),0.,1.);}`;
+  const fs=`precision mediump float;varying vec2 vUV;varying vec2 vQ;
+  uniform sampler2D uTex;uniform float uMode;uniform vec3 uAmb;uniform float uTime;uniform vec2 uTexel;
+  float rnd(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233))+uTime)*43758.5453);}
+  float m(vec2 q){return texture2D(uTex,vec2(clamp(.5+q.x*.5,.5+uTexel.x*2.,1.),q.y)).r;}
+  void main(){
+    if(uMode<.5){gl_FragColor=vec4(texture2D(uTex,vUV).rgb,1.);return;}
+    if(uMode<1.5){vec2 d=(vQ-.5)*2.;float r=dot(d,d);gl_FragColor=vec4(0.,0.,0.,.42*(1.-smoothstep(.05,1.,r)));return;}
+    vec2 t=uTexel*vec2(2.,1.)*1.5;
+    float a=m(vQ)*.4+(m(vQ+vec2(t.x,0.))+m(vQ-vec2(t.x,0.))+m(vQ+vec2(0.,t.y))+m(vQ-vec2(0.,t.y)))*.15;
+    a=smoothstep(.35,.8,a);
+    a*=smoothstep(0.,.14,vQ.y);
+    vec3 c=texture2D(uTex,vec2(clamp(vQ.x*.5,0.,.5-uTexel.x*2.),vQ.y)).rgb;
+    c*=clamp(mix(vec3(1.),uAmb*2.,.35),.6,1.3);
+    c+=(rnd(gl_FragCoord.xy)-.5)*.035;
+    gl_FragColor=vec4(c*a,a);
+  }`;
+  const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o};
+  const pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);gl.useProgram(pr);
+  const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([0,0,1,0,0,1,1,1]),gl.STATIC_DRAW);
+  const aP=gl.getAttribLocation(pr,'aP');gl.enableVertexAttribArray(aP);gl.vertexAttribPointer(aP,2,gl.FLOAT,false,0,0);
+  const U={};['uRect','uUV','uTex','uMode','uAmb','uTime','uTexel'].forEach(n=>U[n]=gl.getUniformLocation(pr,n));
+  const mkTex=()=>{const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+    [[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE],[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR]].forEach(p=>gl.texParameteri(gl.TEXTURE_2D,p[0],p[1]));return t};
+  const tCam=mkTex(), tRem=mkTex();
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+
+  // ambient colour sampler
+  const sc=document.createElement('canvas');sc.width=16;sc.height=9;const sx=sc.getContext('2d',{willReadFrequently:true});
+  setInterval(()=>{if(cam.readyState<2)return;sx.drawImage(cam,0,0,16,9);const d=sx.getImageData(0,0,16,9).data;let r=0,g=0,b=0;
+    for(let i=0;i<d.length;i+=4){r+=d[i];g+=d[i+1];b+=d[i+2]}const n=d.length/4*255;
+    R.amb=R.amb.map((v,i)=>v*.7+[r,g,b][i]/n*.3)},400);
+
+  function size(){const dpr=Math.min(devicePixelRatio||1,2);cv.width=Math.round(innerWidth*dpr);cv.height=Math.round(innerHeight*dpr)}
+  size();addEventListener('resize',size);
+
+  const rect=(x0,y0,x1,y1)=>gl.uniform4f(U.uRect,x0*2-1,1-y1*2,x1*2-1,1-y0*2); // screen fractions, y from top
+
+  function frame(t){
+    const W=cv.width,H=cv.height;gl.viewport(0,0,W,H);
+    gl.uniform1f(U.uTime,(t%10000)/1000);
+    // background camera, cover-fit
+    if(cam.readyState>=2&&cam.videoWidth){
+      gl.bindTexture(gl.TEXTURE_2D,tCam);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,cam);
+      const ca=W/H,va=cam.videoWidth/cam.videoHeight;let u0=0,v0=0,u1=1,v1=1;
+      if(va>ca){const f=ca/va;u0=(1-f)/2;u1=1-u0}else{const f=va/ca;v0=(1-f)/2;v1=1-v0}
+      gl.uniform1f(U.uMode,0);gl.uniform4f(U.uUV,u0,v0,u1,v1);rect(0,0,1,1);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    }
+    // guest cut-out
+    if(remote.readyState>=2&&remote.videoWidth){
+      R.ready=true;
+      gl.bindTexture(gl.TEXTURE_2D,tRem);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,remote);
+      const asp=(remote.videoWidth/2)/remote.videoHeight;
+      const ph=R.h, pw=ph*H*asp/W;
+      gl.uniform4f(U.uUV,0,0,1,1);
+      if(R.shadow){
+        const sw=pw*.6, shh=sw*W/H*.16;
+        gl.uniform1f(U.uMode,1);rect(R.x-sw/2,R.y-shh*.6,R.x+sw/2,R.y+shh*.4);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+      }
+      gl.uniform1f(U.uMode,2);gl.uniform3f(U.uAmb,...R.amb);gl.uniform2f(U.uTexel,1/remote.videoWidth,1/remote.videoHeight);
+      rect(R.x-pw/2,R.y-ph,R.x+pw/2,R.y);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // drag + pinch
+  const pts=new Map();let base=null;
+  cv.addEventListener('pointerdown',e=>{cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);base=null});
+  cv.addEventListener('pointermove',e=>{
+    if(!pts.has(e.pointerId))return;const prev=pts.get(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);
+    if(pts.size===1){R.x=Math.min(1,Math.max(0,R.x+(e.clientX-prev[0])/innerWidth));R.y=Math.min(1.1,Math.max(.2,R.y+(e.clientY-prev[1])/innerHeight))}
+    else if(pts.size===2){const [a,b]=[...pts.values()];const d=Math.hypot(a[0]-b[0],a[1]-b[1]);
+      if(!base)base={d,h:R.h};else R.h=Math.min(1.6,Math.max(.15,base.h*d/base.d))}
+  });
+  const up=e=>{pts.delete(e.pointerId);base=null};
+  cv.addEventListener('pointerup',up);cv.addEventListener('pointercancel',up);
+  cv.addEventListener('wheel',e=>{R.h=Math.min(1.6,Math.max(.15,R.h*(e.deltaY>0?.95:1.05)))},{passive:true});
+}
+
+/* ================= GUEST (front camera) ================= */
+$('guestBtn').onclick=async()=>{
+  const c=code(); if(c.length<4){alert('Enter the host\'s room code');return}
+  enter(); location.hash=c; $('shadowBtn').classList.add('hid');
+  try{
+    localStream=await navigator.mediaDevices.getUserMedia({
+      video:{facingMode:'user',width:{ideal:640},height:{ideal:480}},
+      audio:{echoCancellation:true,noiseSuppression:true}});
+  }catch(e){fail('Camera/mic blocked. Open this page over https and allow access.');return}
+  const self=$('self');self.srcObject=localStream;self.style.display='block';await playSafe(self);
+  setStatus('Loading cut-out AI…');
+
+  // packed canvas: [colour | mask]
+  const pack=document.createElement('canvas'),px=pack.getContext('2d');
+  const mc=document.createElement('canvas'),mx=mc.getContext('2d');
+  let tw=0,th=0;
+  const seg=new SelfieSegmentation({locateFile:f=>MP+f});
+  seg.setOptions({modelSelection:0,selfieMode:false});
+  let first=true;
+  seg.onResults(r=>{
+    const iw=r.image.width,ih=r.image.height,s=Math.min(1,480/Math.max(iw,ih));
+    const w=Math.round(iw*s/2)*2,h=Math.round(ih*s/2)*2;
+    if(w!==tw||h!==th){tw=w;th=h;pack.width=tw*2;pack.height=th;mc.width=tw;mc.height=th}
+    px.globalCompositeOperation='source-over';
+    px.drawImage(r.image,0,0,tw,th);
+    mx.globalCompositeOperation='copy';mx.drawImage(r.segmentationMask,0,0,tw,th);
+    mx.globalCompositeOperation='source-in';mx.fillStyle='#fff';mx.fillRect(0,0,tw,th);
+    px.fillStyle='#000';px.fillRect(tw,0,tw,th);px.drawImage(mc,tw,0);
+    if(first){first=false;connect()}
+  });
+  try{await seg.initialize()}catch(e){fail('Could not load the cut-out AI. Check your connection.');return}
+  let busy=false;
+  const loop=async()=>{if(!busy&&self.readyState>=2){busy=true;try{await seg.send({image:self})}catch(e){}busy=false}requestAnimationFrame(loop)};
+  loop();
+
+  function connect(){
+    setStatus('Joining room '+c+'…');
+    const out=new MediaStream([...pack.captureStream(24).getVideoTracks(),...localStream.getAudioTracks()]);
+    peer=new Peer();
+    peer.on('error',e=>{if(e.type==='peer-unavailable'){fail('No host in room '+c+' yet. Retrying…');setTimeout(dial,3000)}else fail('Connection error: '+e.type)});
+    const dial=()=>{
+      call=peer.call(PREFIX+c,out);
+      if(!call)return;
+      call.on('stream',s=>{const v=$('guestView');v.srcObject=s;v.classList.remove('hid');$('gl').classList.add('hid');playSafe(v);setStatus('Room '+c+' · you are in their room');tip('')});
+      call.on('close',()=>setStatus('Host ended the call'));
+    };
+    peer.on('open',dial);
+  }
+};
+}
+</script>
+</body>
+</html>
