@@ -29,7 +29,8 @@ label{font-size:14px;color:var(--mut)}
 .chip{background:#ffffff22;padding:6px 10px;border-radius:99px;cursor:pointer;border:0;color:#fff;font-size:13px;min-height:36px}
 #tip{position:absolute;left:50%;top:45%;transform:translate(-50%,-50%);background:#000b;padding:14px 18px;border-radius:14px;text-align:center;max-width:86vw;font-size:15px}
 .hid{display:none!important}
-#remote{position:fixed;width:2px;height:2px;opacity:0;pointer-events:none;left:0;top:0}
+#remote{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+#dbg{position:absolute;left:12px;bottom:calc(84px + env(safe-area-inset-bottom));font-size:12px;color:#fffc;background:#0007;padding:4px 8px;border-radius:8px}
 </style>
 </head>
 <body>
@@ -44,18 +45,20 @@ label{font-size:14px;color:var(--mut)}
 </div>
 
 <div id="stage">
+  <video id="remote" playsinline autoplay muted></video>
   <canvas id="gl"></canvas>
   <video id="guestView" playsinline autoplay class="hid"></video>
   <video id="self" playsinline autoplay muted></video>
   <div id="bar"><span id="status">Starting…</span><button class="chip" id="share">Copy invite</button></div>
   <div id="tip" class="hid"></div>
+  <div id="dbg">…</div>
   <div id="ctrls">
     <button class="btn" id="mute">Mute</button>
     <button class="btn" id="shadowBtn">Shadow on</button>
     <button class="btn end" id="end">End</button>
   </div>
 </div>
-<video id="remote" playsinline autoplay></video>
+<audio id="remoteAudio" autoplay></audio>
 <video id="camv" playsinline autoplay muted style="position:fixed;width:2px;height:2px;opacity:0;pointer-events:none"></video>
 
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
@@ -72,6 +75,11 @@ const rnd=()=>Array.from({length:6},()=>'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.f
 const fromHash=location.hash.replace('#','').toUpperCase();
 $('code').value=fromHash||rnd();
 
+function attachRemote(s){const v=$('remote');v.srcObject=s;v.muted=true;v.play().catch(()=>{});
+  const a=$('remoteAudio');a.srcObject=s;playSafe(a)}
+function watch(getCall,role){setInterval(()=>{const c=getCall();const pc=c&&c.peerConnection;const v=role==='host'?$('remote'):$('guestView');
+  $('dbg').textContent=(pc?'link: '+pc.iceConnectionState:'link: none')+' · video: '+(v.videoWidth?v.videoWidth+'×'+v.videoHeight:'none')+(role==='guest'?' · AI: '+G.ai:'')},1000)}
+const G={ai:'loading'};
 const setStatus=t=>$('status').textContent=t;
 const tip=(t,ms)=>{const e=$('tip');if(!t){e.classList.add('hid');return}e.textContent=t;e.classList.remove('hid');if(ms)setTimeout(()=>e.classList.add('hid'),ms)};
 const code=()=>$('code').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
@@ -98,7 +106,7 @@ $('hostBtn').onclick=async()=>{
       audio:{echoCancellation:true,noiseSuppression:true}});
   }catch(e){fail('Camera/mic blocked. Open this page over https and allow access.');return}
   const cam=$('camv'); cam.srcObject=localStream; await playSafe(cam);
-  startRenderer(cam);
+  startRenderer(cam);watch(()=>call,'host');
   setStatus('Room '+c+' · waiting for guest…');
   tip('Share room code '+c+' with your friend',4000);
 
@@ -113,7 +121,7 @@ $('hostBtn').onclick=async()=>{
     const out=new MediaStream([...$('gl').captureStream(24).getVideoTracks(),...localStream.getAudioTracks()]);
     call.answer(out);
     setStatus('Room '+c+' · connecting…');
-    call.on('stream',s=>{const r=$('remote');r.srcObject=s;playSafe(r);setStatus('Room '+c+' · connected');tip('Drag to move · pinch to resize',3000)});
+    call.on('stream',s=>{attachRemote(s);setStatus('Room '+c+' · connected');tip('Drag to move · pinch to resize',3000)});
     call.on('close',()=>{setStatus('Room '+c+' · guest left');R.ready=false});
   });
 };
@@ -226,19 +234,24 @@ $('guestBtn').onclick=async()=>{
   let tw=0,th=0;
   const seg=new SelfieSegmentation({locateFile:f=>MP+f});
   seg.setOptions({modelSelection:0,selfieMode:false});
-  let first=true;
-  seg.onResults(r=>{
-    const iw=r.image.width,ih=r.image.height,s=Math.min(1,480/Math.max(iw,ih));
-    const w=Math.round(iw*s/2)*2,h=Math.round(ih*s/2)*2;
-    if(w!==tw||h!==th){tw=w;th=h;pack.width=tw*2;pack.height=th;mc.width=tw;mc.height=th}
+  watch(()=>call,'guest');
+  const fit=(iw,ih)=>{const s=Math.min(1,480/Math.max(iw,ih));const w=Math.round(iw*s/2)*2,h=Math.round(ih*s/2)*2;
+    if(w!==tw||h!==th){tw=w;th=h;pack.width=tw*2;pack.height=th;mc.width=tw;mc.height=th}};
+  let lastAI=0;
+  // fallback: if AI gives nothing for 3s, send plain video with a full mask so the person still appears
+  setInterval(()=>{if(performance.now()-lastAI<3000||self.readyState<2)return;G.ai=lastAI?'stalled':'not loaded (sending full frame)';
+    fit(self.videoWidth,self.videoHeight);px.drawImage(self,0,0,tw,th);px.fillStyle='#fff';px.fillRect(tw,0,tw,th)},80);
+  const waitCam=()=>self.videoWidth?(fit(self.videoWidth,self.videoHeight),px.fillStyle='#000',px.fillRect(0,0,tw*2,th),connect()):setTimeout(waitCam,100);
+  waitCam();
+  seg.onResults(r=>{lastAI=performance.now();G.ai='on';
+    fit(r.image.width,r.image.height);
     px.globalCompositeOperation='source-over';
     px.drawImage(r.image,0,0,tw,th);
     mx.globalCompositeOperation='copy';mx.drawImage(r.segmentationMask,0,0,tw,th);
     mx.globalCompositeOperation='source-in';mx.fillStyle='#fff';mx.fillRect(0,0,tw,th);
     px.fillStyle='#000';px.fillRect(tw,0,tw,th);px.drawImage(mc,tw,0);
-    if(first){first=false;connect()}
   });
-  try{await seg.initialize()}catch(e){fail('Could not load the cut-out AI. Check your connection.');return}
+  try{await seg.initialize()}catch(e){G.ai='failed'}
   let busy=false;
   const loop=async()=>{if(!busy&&self.readyState>=2){busy=true;try{await seg.send({image:self})}catch(e){}busy=false}requestAnimationFrame(loop)};
   loop();
@@ -251,7 +264,7 @@ $('guestBtn').onclick=async()=>{
     const dial=()=>{
       call=peer.call(PREFIX+c,out);
       if(!call)return;
-      call.on('stream',s=>{const v=$('guestView');v.srcObject=s;v.classList.remove('hid');$('gl').classList.add('hid');playSafe(v);setStatus('Room '+c+' · you are in their room');tip('')});
+      call.on('stream',s=>{const v=$('guestView');v.srcObject=s;v.muted=true;v.classList.remove('hid');$('gl').classList.add('hid');v.play().catch(()=>{});const a=$('remoteAudio');a.srcObject=s;playSafe(a);setStatus('Room '+c+' · you are in their room');tip('')});
       call.on('close',()=>setStatus('Host ended the call'));
     };
     peer.on('open',dial);
