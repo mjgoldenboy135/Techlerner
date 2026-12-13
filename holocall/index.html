@@ -139,7 +139,10 @@ $('hostBtn').onclick=async()=>{
   try{localStream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:{echoCancellation:true,noiseSuppression:true}})}
   catch(e){fail('Camera/mic blocked. Allow access and reload.');return}
   const cam=$('camv');cam.srcObject=localStream;cam.play().catch(()=>{});
-  onVideo=b=>createImageBitmap(b).then(bm=>{if(R.img&&R.img.close)R.img.close();R.img=bm;R.fresh=true}).catch(()=>{});
+  const rc=document.createElement('canvas'),rx=rc.getContext('2d');
+  // draw into a canvas first: phones ignore WebGL's flip flag for ImageBitmaps, which turned the guest upside down
+  onVideo=b=>createImageBitmap(b).then(bm=>{if(rc.width!==bm.width||rc.height!==bm.height){rc.width=bm.width;rc.height=bm.height}
+    rx.drawImage(bm,0,0);bm.close&&bm.close();R.img=rc;R.fresh=true}).catch(()=>{});
   startRenderer(cam);startMic(localStream);connectRelay();
   setStatus('Room '+room+' · waiting for guest…');tip('Share room code '+room+' or tap Copy invite',4000);
 };
